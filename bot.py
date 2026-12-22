@@ -1,10 +1,13 @@
+import asyncio
+import logging
+from itertools import islice
+from urllib.parse import urlparse
+
 import discord
 from discord.ext import commands
 from yt_dlp import YoutubeDL
-import asyncio
-from pytube import Playlist
-from utils.token import Token
-import logging
+
+from utils.token import TOKEN
 
 # Налаштування базового логування
 logging.basicConfig(level=logging.INFO,
@@ -19,7 +22,6 @@ class MyBot(commands.Bot):
         logger.info(f"Logged in as {self.user}")
 
 
-TOKEN = Token
 intents = discord.Intents.all()
 intents.members = True
 
@@ -29,10 +31,102 @@ FFMPEG_OPTIONS = {'before_options': '-reconnect 1 -reconnect_streamed 1 -reconne
 global global_vol
 global_vol = 0.10
 queue = asyncio.Queue()
+playback_lock = asyncio.Lock()
+
+
+def _is_http_url(url):
+    return isinstance(url, str) and urlparse(url).scheme in ('http', 'https')
+
+
+def _playlist_entry_url(entry):
+    if not isinstance(entry, dict):
+        return None
+
+    url = entry.get('webpage_url') or entry.get('url') or entry.get('id')
+    if not isinstance(url, str) or not url:
+        return None
+    if _is_http_url(url):
+        return url
+
+    video_id = entry.get('id') or url
+    if not isinstance(video_id, str):
+        return None
+    if 'youtube' in (entry.get('ie_key') or '').lower() or len(video_id) == 11:
+        return f'https://www.youtube.com/watch?v={video_id}'
+    return url
+
+
+def extract_track_info(url):
+    ydl_opts = {
+        'format': 'bestaudio/best',
+        'noplaylist': True,
+        'quiet': True,
+        'no_warnings': True,
+    }
+    target = url if _is_http_url(url) else f'ytsearch1:{url}'
+
+    with YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(target, download=False)
+        if not isinstance(info, dict):
+            raise ValueError('Не вдалося отримати інформацію про відео')
+
+        entries = info.get('entries')
+        if entries is not None:
+            entry = next((item for item in entries if isinstance(item, dict)), None)
+            if entry is None:
+                raise ValueError('Не знайдено результатів пошуку')
+            video_url = _playlist_entry_url(entry)
+            if not video_url:
+                raise ValueError('Не вдалося визначити URL відео')
+            info = ydl.extract_info(video_url, download=False)
+            if not isinstance(info, dict):
+                raise ValueError('Не вдалося отримати інформацію про відео')
+
+    stream = None
+    candidates = [info]
+    candidates.extend(info.get('requested_downloads') or [])
+    candidates.extend(info.get('formats') or [])
+    for candidate in candidates:
+        if isinstance(candidate, dict) and candidate.get('url') and candidate.get('acodec') != 'none':
+            stream = candidate['url']
+            break
+
+    if not stream:
+        raise ValueError('Не вдалося отримати URL аудіопотоку')
+
+    channel = info.get('channel') or info.get('uploader')
+    title = info.get('title') or 'Unknown'
+    if channel:
+        title = f'{channel} - {title}'
+    return stream, title
+
+
+def extract_playlist_tracks(playlist_url):
+    ydl_opts = {
+        'extract_flat': True,
+        'playlist_items': '1:25',
+        'quiet': True,
+        'no_warnings': True,
+        'skip_download': True,
+    }
+
+    with YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(playlist_url, download=False)
+
+    if not isinstance(info, dict):
+        return 'Плейлист', []
+
+    tracks = []
+    for entry in islice(info.get('entries') or [], 25):
+        entry_url = _playlist_entry_url(entry)
+        if entry_url:
+            tracks.append((entry_url, entry.get('title') or 'Unknown'))
+    return info.get('title') or 'Плейлист', tracks
 
 
 async def connect_to_voice(ctx):
-    voice_channel = ctx.author.voice.channel
+    voice_state = getattr(ctx.author, 'voice', None)
+    voice_channel = getattr(voice_state, 'channel', None)
     if not voice_channel:
         logger.warning(
             f"Користувач {ctx.author.name} спробував підключитись до бота без підключення до голосового каналу на сервері {ctx.guild.name}.")
@@ -59,82 +153,62 @@ async def play_music(ctx, url):
         logger.error(f"Помилка під час підключення до голосового каналу на сервері {ctx.guild.name}: {e}")
         return
 
-    voice_client = ctx.voice_client
     try:
-        # ВИПРАВЛЕННЯ: Оновлені параметри yt-dlp для обходу обмежень YouTube
-        ydl_opts = {
-            'format': 'bestaudio/best',
-            'noplaylist': True,
-            'quiet': True,  # Приховуємо більшість виводу
-            'no_warnings': True,  # Приховуємо попередження
-            'ignoreerrors': False,
-            'default_search': 'auto',
-            'source_address': '0.0.0.0',
-            'extractor_args': {
-                'youtube': {
-                    'player_client': ['ios', 'android'],  # iOS клієнт часто працює краще
-                    'skip': ['hls', 'dash'],  # Пропускаємо проблемні формати
-                }
-            },
-        }
-
-        with YoutubeDL(ydl_opts) as ydl:
-            if 'https:' in url:
-                info = ydl.extract_info(url, download=False)
-                # Безпечне отримання назви каналу та треку
-                if isinstance(info, dict):
-                    channel = info.get('channel') or info.get('uploader', 'Unknown')
-                    title = f"{channel} - {info.get('title', 'Unknown')}"
-                    # Пробуємо отримати URL з різних джерел
-                    stream = info.get('url') or info.get('requested_downloads', [{}])[0].get('url')
-                    if not stream and 'formats' in info:
-                        # Знаходимо перший аудіоформат
-                        for fmt in info['formats']:
-                            if fmt.get('acodec') != 'none' and fmt.get('url'):
-                                stream = fmt['url']
-                                break
-                else:
-                    raise Exception("Не вдалося отримати інформацію про відео")
-            else:
-                info = ydl.extract_info(f"ytsearch:{url}", download=False)
-                if 'entries' in info and len(info['entries']) > 0:
-                    video_info = info['entries'][0]
-                    title = video_info.get('title', 'Unknown')
-                    stream = video_info.get('url')
-                    if not stream and 'formats' in video_info:
-                        for fmt in video_info['formats']:
-                            if fmt.get('acodec') != 'none' and fmt.get('url'):
-                                stream = fmt['url']
-                                break
-                else:
-                    raise Exception("Не знайдено результатів пошуку")
-
-            if not stream:
-                raise Exception("Не вдалося отримати URL потоку")
-
-            await queue.put([stream, title])
-            logger.info(f"До черги додано трек '{title}' ({url}) на сервері '{ctx.guild.name}'.")
-
-            if not voice_client.is_playing():
-                await play_next(ctx)
-
+        await queue.put((ctx, url, None))
+        logger.info(f"До черги додано посилання на трек ({url}) на сервері '{ctx.guild.name}'.")
+        voice_client = ctx.voice_client
+        if not voice_client.is_playing() and not voice_client.is_paused():
+            await play_next(ctx)
     except Exception as e:
         logger.error(f"Помилка під час відтворення музики за посиланням '{url}' на сервері {ctx.guild.name}: {e}")
         await ctx.send(f"Помилка під час відтворення музики: {e}")
 
 
+def _schedule_play_next(ctx, error):
+    if error:
+        logger.error(f"Помилка під час відтворення треку на сервері {ctx.guild.name}: {error}")
+    if not bot.loop.is_closed():
+        asyncio.run_coroutine_threadsafe(play_next(ctx), bot.loop)
+
+
 async def play_next(ctx):
     global global_vol
-    voice_client = ctx.voice_client
-    if not queue.empty():
-        await clear_messages(ctx)
-        track_url_title = await queue.get()
-        logger.info(f"Початок відтворення треку '{track_url_title[1]}' на сервері '{ctx.guild.name}'.")
-        await ctx.send(f'Зараз грає : {track_url_title[1]}')
-        source = discord.PCMVolumeTransformer(discord.FFmpegPCMAudio(track_url_title[0], **FFMPEG_OPTIONS),
-                                              volume=global_vol)
-        voice_client.play(source, after=lambda e: bot.loop.create_task(play_next(ctx)))
-    else:
+    async with playback_lock:
+        voice_client = ctx.voice_client
+        if not voice_client or voice_client.is_playing() or voice_client.is_paused():
+            return
+
+        while not queue.empty():
+            track_ctx, url, _ = await queue.get()
+            try:
+                stream, title = await asyncio.to_thread(extract_track_info, url)
+            except Exception as e:
+                logger.warning(f"Не вдалося завантажити трек '{url}', пропускаю: {e}")
+                await track_ctx.send(f"Не вдалося завантажити трек, пропускаю його: {e}")
+                queue.task_done()
+                continue
+
+            voice_client = track_ctx.voice_client
+            if not voice_client:
+                queue.task_done()
+                continue
+
+            try:
+                await clear_messages(track_ctx)
+                logger.info(f"Початок відтворення треку '{title}' на сервері '{track_ctx.guild.name}'.")
+                await track_ctx.send(f'Зараз грає : {title}')
+                source = discord.PCMVolumeTransformer(
+                    discord.FFmpegPCMAudio(stream, **FFMPEG_OPTIONS), volume=global_vol)
+                voice_client.play(source, after=lambda e: _schedule_play_next(track_ctx, e))
+            except Exception as e:
+                logger.error(f"Не вдалося запустити трек '{title}', пропускаю: {e}")
+                await track_ctx.send(f"Не вдалося відтворити трек, пропускаю його: {e}")
+                queue.task_done()
+                continue
+
+            queue.task_done()
+            return
+
         logger.info(
             f"Черга відтворення закінчилась на сервері {ctx.guild.name}. Бот відключається від голосового каналу.")
         await ctx.send('У черзі закінчились треки')
@@ -301,131 +375,40 @@ async def slash_next(interaction: discord.Interaction):
         await interaction.response.send_message("Зараз нічого не грає.")
 
 
-@bot.command(name="playlist", aliases=['pl', 'пл', 'плейлист'])
-async def playlist(ctx, playlist_url):
-    await clear_messages(ctx)
-
+async def add_playlist_to_queue(ctx, playlist_url):
     voice_client = await connect_to_voice(ctx)
     if not voice_client:
         return
 
-    # ВИПРАВЛЕННЯ: Оновлені параметри для плейлистів
-    ydl_opts = {
-        'extract_flat': True,
-        'quiet': True,
-        'no_warnings': True,
-        'skip_download': True,
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['ios', 'android'],
-                'skip': ['hls', 'dash'],
-            }
-        },
-    }
-
     try:
-        with YoutubeDL(ydl_opts) as ydl:
-            info_dict = ydl.extract_info(playlist_url, download=False)
-            logger.debug(f"Інформація про плейлист '{playlist_url}': {info_dict}")
-            if 'entries' in info_dict:
-                playlist_entries = info_dict['entries']
-                if len(playlist_entries) > 0:
-                    await ctx.send(
-                        f"Плейлист {info_dict['title']} містить {len(playlist_entries[:25])} треків. Додаємо до черги...")
-                    for entry in playlist_entries[:25]:
-                        if 'url' in entry:
-                            await play_music(ctx, entry['url'])
-                            await asyncio.sleep(1)
-                    await ctx.send(
-                        f"Плейлист {info_dict['title']} з перших {len(playlist_entries[:25])} треків доданий до черги.")
+        title, tracks = await asyncio.to_thread(extract_playlist_tracks, playlist_url)
+        if not tracks:
+            await ctx.send("Плейлист порожній або не містить дійсних посилань на відео.")
+            return
 
-                    if not ctx.voice_client.is_playing():
-                        await play_next(ctx)
-                else:
-                    await ctx.send(f"Плейлист порожній або не вдалося знайти треки.")
-            elif info_dict.get('_type') == 'playlist':
-                playlist = Playlist(playlist_url)
-                playlist_url_list = list(playlist.video_urls)
-                if len(playlist_url_list) >= 1:
-                    await ctx.send(f"Плейлист налічує {len(playlist_url_list[:25])} треків. Додаємо до черги...")
-                    for url in playlist_url_list[:25]:
-                        await play_music(ctx, url)
-                        await asyncio.sleep(1)
-                    await ctx.send(f"Перші {len(playlist_url_list[:25])} треків з плейлиста додано до черги.")
-                    if not ctx.voice_client.is_playing():
-                        await play_next(ctx)
-                else:
-                    await ctx.send("Плейлист порожній або не містить дійсних посилань на відео.")
-            else:
-                await ctx.send("Не вдалося знайти треки в плейлисті.")
+        for url, track_title in tracks:
+            queue.put_nowait((ctx, url, track_title))
+
+        logger.info(f"До черги додано {len(tracks)} треків з плейлиста '{title}' на сервері '{ctx.guild.name}'.")
+        await ctx.send(f"Плейлист {title}: до черги додано {len(tracks)} треків.")
+        if not voice_client.is_playing() and not voice_client.is_paused():
+            await play_next(ctx)
     except Exception as e:
         logger.error(f"Помилка при обробці плейлиста '{playlist_url}' на сервері {ctx.guild.name}: {e}")
         await ctx.send(f"Помилка при додаванні плейлисту: {e}")
 
 
+@bot.command(name="playlist", aliases=['pl', 'пл', 'плейлист'])
+async def playlist(ctx, playlist_url):
+    await clear_messages(ctx)
+    await add_playlist_to_queue(ctx, playlist_url)
+
+
 @bot.tree.command(name="playlist", description="Додати плейлист до черги")
 async def slash_playlist(interaction: discord.Interaction, playlist_url: str):
     await interaction.response.send_message(f"Обробка плейлиста: {playlist_url}")
-
     ctx = await bot.get_context(interaction)
-    channel = interaction.channel
-
-    voice_client = await connect_to_voice(ctx)
-    if not voice_client:
-        await channel.send("Не вдалося підключитися до голосового каналу.")
-        return
-
-    ydl_opts = {
-        'extract_flat': True,
-        'quiet': True,
-        'no_warnings': True,
-        'skip_download': True,
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['ios', 'android'],
-                'skip': ['hls', 'dash'],
-            }
-        },
-    }
-
-    try:
-        with YoutubeDL(ydl_opts) as ydl:
-            info_dict = ydl.extract_info(playlist_url, download=False)
-            logger.debug(f"Інформація про плейлист '{playlist_url}': {info_dict}")
-            if 'entries' in info_dict:
-                playlist_entries = info_dict['entries']
-                if len(playlist_entries) > 0:
-                    await channel.send(
-                        f"Плейлист {info_dict['title']} містить {len(playlist_entries[:25])} треків. Додаємо до черги...")
-                    for entry in playlist_entries[:25]:
-                        if 'url' in entry:
-                            await play_music(ctx, entry['url'])
-                            await asyncio.sleep(1)
-                    await channel.send(
-                        f"Плейлист {info_dict['title']} з перших {len(playlist_entries[:25])} треків доданий до черги.")
-
-                    if not ctx.voice_client.is_playing():
-                        await play_next(ctx)
-                else:
-                    await channel.send(f"Плейлист порожній або не вдалося знайти треки.")
-            elif info_dict.get('_type') == 'playlist':
-                playlist = Playlist(playlist_url)
-                playlist_url_list = list(playlist.video_urls)
-                if len(playlist_url_list) >= 1:
-                    await channel.send(f"Плейлист налічує {len(playlist_url_list[:25])} треків. Додаємо до черги...")
-                    for url in playlist_url_list[:25]:
-                        await play_music(ctx, url)
-                        await asyncio.sleep(1)
-                    await channel.send(f"Перші {len(playlist_url_list[:25])} треків з плейлиста додано до черги.")
-                    if not ctx.voice_client.is_playing():
-                        await play_next(ctx)
-                else:
-                    await channel.send("Плейлист порожній або не містить дійсних посилань на відео.")
-            else:
-                await channel.send("Не вдалося знайти треки в плейлисті.")
-    except Exception as e:
-        logger.error(f"Помилка при обробці плейлиста '{playlist_url}' на сервері {ctx.guild.name}: {e}")
-        await channel.send(f"Помилка при додаванні плейлисту: {e}")
+    await add_playlist_to_queue(ctx, playlist_url)
 
 
 @bot.command(name="clear", aliases=["clean", "delete", 'видали', 'очисти'])
